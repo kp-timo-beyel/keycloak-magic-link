@@ -13,10 +13,13 @@ import static io.phasetwo.keycloak.magic.auth.token.LoginToken.KEY_USER_ID;
 import io.phasetwo.keycloak.magic.auth.token.LoginTokenKeys;
 import io.phasetwo.keycloak.magic.auth.token.StatelessLoginToken;
 import jakarta.ws.rs.core.Response;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import lombok.extern.jbosslog.JBossLog;
 import org.keycloak.authentication.AuthenticationFlowContext;
 import org.keycloak.authentication.AuthenticationFlowError;
@@ -76,6 +79,22 @@ class LoginTokenHelper {
   static final String REQUIRE_CLIENT_BINDING_CONFIG_PROPERTY =
       "ext-login-token-require-client-binding";
 
+  /**
+   * Execution config key of {@link LoginTokenVerifier}: when {@code "true"}, a login for a
+   * different user than the one already signed in always asks for confirmation, whatever the
+   * token's {@code confirmUserSwitch} flag says. Default (unset or {@code "false"}): the token
+   * decides.
+   */
+  static final String ALWAYS_CONFIRM_USER_SWITCH_CONFIG_PROPERTY =
+      "ext-login-token-always-confirm-user-switch";
+
+  /**
+   * Execution config key of {@link LoginTokenVerifier}: when {@code "true"}, every token login
+   * shows a "continue as ..." page before the token is redeemed, also when nobody is signed in.
+   * Default (unset or {@code "false"}): a valid token is redeemed immediately.
+   */
+  static final String CONFIRM_LOGIN_CONFIG_PROPERTY = "ext-login-token-confirm-login";
+
   // Direct-grant verification result codes (see verifyDirectGrant)
   /** Token missing, expired, client-mismatched, or already redeemed. */
   static final String DG_INVALID_TOKEN = "invalid_token";
@@ -92,6 +111,9 @@ class LoginTokenHelper {
 
   /** Display name of the login token target user. */
   static final String NOTE_TARGET_USERNAME = "lt_target_username";
+
+  /** tokenId pending the "continue as ..." confirmation shown before redemption. */
+  static final String NOTE_PENDING_LOGIN_CONFIRMATION = "lt_pending_login_confirmation";
 
   private LoginTokenHelper() {}
 
@@ -264,6 +286,43 @@ class LoginTokenHelper {
    * Builds the "Client ID must match" {@link ProviderConfigProperty} shown in the admin console
    * for all three Login Token authenticator factories.
    */
+  /** Reads a boolean execution option that is off unless it is set to {@code "true"}. */
+  static boolean isEnabled(AuthenticationFlowContext context, String configProperty) {
+    AuthenticatorConfigModel config = context.getAuthenticatorConfig();
+    if (config == null || config.getConfig() == null) {
+      return false;
+    }
+    return Boolean.parseBoolean(config.getConfig().get(configProperty));
+  }
+
+  static ProviderConfigProperty alwaysConfirmUserSwitchConfigProperty() {
+    ProviderConfigProperty prop = new ProviderConfigProperty();
+    prop.setType(ProviderConfigProperty.BOOLEAN_TYPE);
+    prop.setName(ALWAYS_CONFIRM_USER_SWITCH_CONFIG_PROPERTY);
+    prop.setLabel("Always confirm user switch");
+    prop.setHelpText(
+        "When OFF (default), the token decides: a token created with confirm_user_switch=true"
+            + " asks before signing out a different user, any other token signs them out"
+            + " silently. When ON, the confirmation is always shown, whatever the token says.");
+    prop.setDefaultValue("false");
+    return prop;
+  }
+
+  static ProviderConfigProperty confirmLoginConfigProperty() {
+    ProviderConfigProperty prop = new ProviderConfigProperty();
+    prop.setType(ProviderConfigProperty.BOOLEAN_TYPE);
+    prop.setName(CONFIRM_LOGIN_CONFIG_PROPERTY);
+    prop.setLabel("Confirm before login");
+    prop.setHelpText(
+        "When OFF (default), a valid token signs the user in immediately. When ON, a page naming"
+            + " the account asks the user to continue before the token is redeemed, also when"
+            + " nobody is signed in. This protects a user who was sent somebody else's login link,"
+            + " and keeps link scanners from using up a use-limited token. Leave it OFF for flows"
+            + " that must complete without user interaction.");
+    prop.setDefaultValue("false");
+    return prop;
+  }
+
   static ProviderConfigProperty requireClientBindingConfigProperty() {
     ProviderConfigProperty prop = new ProviderConfigProperty();
     prop.setType(ProviderConfigProperty.BOOLEAN_TYPE);
@@ -300,6 +359,56 @@ class LoginTokenHelper {
       String tokenId,
       Runnable onInvalidToken,
       Consumer<String> onAutoLogout) {
+    handleTokenId(context, tokenId, onInvalidToken, onAutoLogout, false);
+  }
+
+  /** What to do with a valid token, given who is signed in and how the execution is configured. */
+  enum NextStep {
+    /** Ask before signing out the user who is signed in. */
+    USER_SWITCH_FORM,
+    /** Sign out the user who is signed in without asking. */
+    AUTO_LOGOUT,
+    /** Ask whether to continue as the token's user; nothing is redeemed yet. */
+    LOGIN_CONFIRMATION_FORM,
+    /** Redeem the token. */
+    COMPLETE
+  }
+
+  /**
+   * @param differentUserSignedIn the browser has a session for another user than the token's
+   * @param tokenAsksForConfirmation the token was created with {@code confirm_user_switch=true}
+   * @param autoLogoutAllowed the caller may sign the other user out without asking
+   * @param confirmLogin the "continue as ..." page is still due for this login. A session is then
+   *     never ended without asking: the page exists so that nothing happens to the browser's
+   *     session before the user agreed.
+   */
+  static NextStep nextStep(
+      boolean differentUserSignedIn,
+      boolean tokenAsksForConfirmation,
+      boolean autoLogoutAllowed,
+      boolean confirmLogin) {
+    if (differentUserSignedIn) {
+      return autoLogoutAllowed && !tokenAsksForConfirmation && !confirmLogin
+          ? NextStep.AUTO_LOGOUT
+          : NextStep.USER_SWITCH_FORM;
+    }
+    return confirmLogin ? NextStep.LOGIN_CONFIRMATION_FORM : NextStep.COMPLETE;
+  }
+
+  /**
+   * As {@link #handleTokenId(AuthenticationFlowContext, String, Runnable, Consumer)}, with the
+   * "continue as ..." page.
+   *
+   * @param confirmLogin show the "continue as ..." page instead of redeeming the token. The page
+   *     is shown before {@link #reserveUse}, so declining it, or never answering it, does not cost
+   *     a use. Pass {@code false} once the user has confirmed.
+   */
+  static void handleTokenId(
+      AuthenticationFlowContext context,
+      String tokenId,
+      Runnable onInvalidToken,
+      Consumer<String> onAutoLogout,
+      boolean confirmLogin) {
 
     ResolvedToken resolved = lookupAndValidate(context, tokenId);
     switch (resolved.status) {
@@ -323,30 +432,70 @@ class LoginTokenHelper {
     AuthenticationManager.AuthResult cookie =
         AuthenticationManager.authenticateIdentityCookie(
             context.getSession(), context.getRealm(), false);
-    if (cookie != null
-        && cookie.getUser() != null
-        && !cookie.getUser().getId().equals(targetUser.getId())) {
+    boolean differentUserSignedIn =
+        cookie != null
+            && cookie.getUser() != null
+            && !cookie.getUser().getId().equals(targetUser.getId());
+    boolean confirmFlag = "true".equalsIgnoreCase(notes.get(KEY_CONFIRM_USER_SWITCH));
+    String targetDisplay = displayName(targetUser);
 
-      String currentDisplay = displayName(cookie.getUser());
-      String targetDisplay = displayName(targetUser);
-      log.debugf("[LT] user switch required: '%s' → '%s'", currentDisplay, targetDisplay);
-
-      boolean confirmFlag = "true".equalsIgnoreCase(notes.get(KEY_CONFIRM_USER_SWITCH));
-      if (onAutoLogout != null && !confirmFlag) {
-        // Auto-logout: caller (LoginTokenVerifier) handles the redirect.
+    switch (nextStep(differentUserSignedIn, confirmFlag, onAutoLogout != null, confirmLogin)) {
+      case AUTO_LOGOUT:
+        // Caller (LoginTokenVerifier) handles the redirect.
         log.debugf(
             "[LT] auto-logout: signing out '%s' to authenticate '%s'",
-            currentDisplay, targetDisplay);
+            displayName(cookie.getUser()), targetDisplay);
         onAutoLogout.accept(tokenId);
-      } else {
-        // Show confirmation form (always for the form authenticator; conditionally for the
-        // verifier when confirmUserSwitch=true).
-        showUserSwitchForm(context, tokenId, currentDisplay, targetDisplay);
-      }
-      return;
+        return;
+      case USER_SWITCH_FORM:
+        // Always for the form authenticator; for the verifier when the token or the execution
+        // asks for it.
+        log.debugf(
+            "[LT] user switch required: '%s' → '%s'", displayName(cookie.getUser()), targetDisplay);
+        showUserSwitchForm(context, tokenId, displayName(cookie.getUser()), targetDisplay);
+        return;
+      case LOGIN_CONFIRMATION_FORM:
+        showLoginConfirmationForm(context, tokenId, targetDisplay);
+        return;
+      default:
+        completeAuth(context, resolved.useId, notes, expiryStr, targetUser, onInvalidToken);
     }
+  }
 
-    completeAuth(context, resolved.useId, notes, expiryStr, targetUser, onInvalidToken);
+  // -------------------------------------------------------------------------
+  // "Continue as ..." confirmation shown before redemption
+  // -------------------------------------------------------------------------
+
+  /**
+   * Renders {@code login-token-confirm.ftl}, which names the token's user and asks whether to
+   * continue. Nothing has been redeemed at this point.
+   */
+  static void showLoginConfirmationForm(
+      AuthenticationFlowContext context, String tokenId, String targetDisplay) {
+    context.getAuthenticationSession().removeAuthNote(NOTE_PENDING_TOKEN);
+    context.getAuthenticationSession().setAuthNote(NOTE_PENDING_LOGIN_CONFIRMATION, tokenId);
+
+    Response challenge =
+        context
+            .form()
+            .setAttribute("targetUsername", targetDisplay)
+            .createForm("login-token-confirm.ftl");
+    context.challenge(challenge);
+  }
+
+  /**
+   * Dispatches the submission of the "continue as ..." page: {@code action=continue} runs {@code
+   * onContinue} with the pending token; anything else calls {@link #failWithAccessDenied}.
+   */
+  static void handleLoginConfirmationAction(
+      AuthenticationFlowContext context, String pendingToken, Consumer<String> onContinue) {
+    context.getAuthenticationSession().removeAuthNote(NOTE_PENDING_LOGIN_CONFIRMATION);
+    String action = context.getHttpRequest().getDecodedFormParameters().getFirst("action");
+    if ("continue".equals(action)) {
+      onContinue.accept(pendingToken);
+    } else {
+      failWithAccessDenied(context);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -362,6 +511,7 @@ class LoginTokenHelper {
       String tokenId,
       String currentDisplay,
       String targetDisplay) {
+    context.getAuthenticationSession().removeAuthNote(NOTE_PENDING_LOGIN_CONFIRMATION);
     context.getAuthenticationSession().setAuthNote(NOTE_PENDING_TOKEN, tokenId);
     context.getAuthenticationSession().setAuthNote(NOTE_CURRENT_USERNAME, currentDisplay);
     context.getAuthenticationSession().setAuthNote(NOTE_TARGET_USERNAME, targetDisplay);
@@ -633,6 +783,24 @@ class LoginTokenHelper {
   }
 
   /**
+   * The levels to record for a token of {@code tokenLevel}, ascending, so that the last one
+   * recorded, the token's own, is left as the level of the running login.
+   *
+   * <p>Lower levels are included only when the flow has a condition for them. Keycloak stops
+   * reading the level map of a session at the first level it finds no condition for, so an entry
+   * for an unconfigured level would hide every level above it.
+   */
+  static List<Integer> levelsToRecord(int tokenLevel, Set<Integer> configuredLevels) {
+    List<Integer> levels =
+        configuredLevels.stream()
+            .filter(level -> level < tokenLevel)
+            .sorted()
+            .collect(Collectors.toCollection(ArrayList::new));
+    levels.add(tokenLevel);
+    return levels;
+  }
+
+  /**
    * Sets the authenticated user on the context, applies optional email-verification / LOA /
    * remember-me from the token notes, and calls {@code context.success()}. Assumes a redemption
    * has already been claimed via {@link #reserveUse}.
@@ -648,9 +816,20 @@ class LoginTokenHelper {
 
     Integer loaLevel = resolveLoaLevel(context, notes);
     if (loaLevel != null) {
-      new AcrStore(context.getSession(), context.getAuthenticationSession())
-          .setLevelAuthenticated(loaLevel);
-      log.debugf("[LT] LOA %d set for user '%s'", loaLevel, user.getId());
+      // Keycloak's LoA condition looks up exactly its own level in the level map; a higher level
+      // does not stand in for a lower one. A flow with a condition for level 1 and one for level 2
+      // would therefore prompt a user who came in with a level 2 token, because level 1 is
+      // missing. Record every level the flow has a condition for, up to the token's level. They
+      // must be in the map before it is copied to the user session below: nothing later in the
+      // flow gets its additions persisted when the LoA sub-flows are skipped.
+      AcrStore acrStore = new AcrStore(context.getSession(), context.getAuthenticationSession());
+      Set<Integer> configuredLevels =
+          LoAUtil.getLoaMaxAgesConfiguredInRealmFlow(
+                  context.getRealm(), context.getTopLevelFlow().getId())
+              .keySet();
+      List<Integer> levels = levelsToRecord(loaLevel, configuredLevels);
+      levels.forEach(acrStore::setLevelAuthenticated);
+      log.debugf("[LT] LOA levels %s set for user '%s'", levels, user.getId());
       // Persist LOA_MAP directly to the UserSession note.
       // ConditionalLoaAuthenticator.onTopFlowSuccess() normally does this, but may not be
       // invoked when the LOA conditional sub-flow is skipped (because login token already
